@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm test *)",
+      "Bash(npm run *)",
+      "Bash(timeout 5 node -e \"import\\('./dist/index.js'\\).then\\(m => { const q = new m.Queue\\(\\); q.add\\(1, {delay: 60000}\\); q.process\\(\\(\\)=>{}\\); console.log\\('queued, returning'\\); }\\)\")",
+      "Bash(node -e \"import\\('./dist/index.js'\\).then\\(m => { const q = new m.Queue\\(\\); q.add\\(1, {delay: 60000}\\); q.process\\(\\(\\)=>{}\\); console.log\\('queued, returning'\\); }\\)\")",
+      "Bash(npm install *)",
+      "Bash(mkdir -p /Users/samuel/Desktop/proyectos/scheduler-ts/src /Users/samuel/Desktop/proyectos/scheduler-ts/tests /Users/samuel/Desktop/proyectos/scheduler-ts/examples && echo \"done\")",
+      "Bash(npx vitest *)"
+    ]
+  }
+}
