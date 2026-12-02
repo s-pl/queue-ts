@@ -24,7 +24,7 @@ A tiny, fast, in-memory job queue for Node.js. Zero runtime dependencies. Full T
 
 - **No persistence** — jobs are lost if the process restarts
 - **No distribution** — single process only; use BullMQ for Redis-backed distributed queues
-- **Cancellation is cooperative** — `job.signal` is aborted but the handler keeps running unless it checks the signal
+- **Cancellation is cooperative** — `job.signal` is aborted, but the queue retains the concurrency slot until the handler settles. A handler that never settles will keep its slot occupied.
 
 ---
 
@@ -176,7 +176,7 @@ interface Job<T> {
   startedAt?: number;     // Date.now() when execution started
   delay?: number;
   timeout?: number;
-  signal: AbortSignal;    // aborted on timeout or cancel()
+  signal: AbortSignal;    // per-attempt signal; aborted on timeout or cancel()
 }
 ```
 
@@ -251,6 +251,10 @@ const queue = new Queue({
 ---
 
 ## Cooperative cancellation
+
+Timeouts and cancellation signal the active attempt immediately, but the job is not finalized and its concurrency slot is not released until the handler settles. Handlers should honor the signal and await all their work. A handler that never settles blocks its slot indefinitely; the queue cannot forcibly terminate arbitrary JavaScript. Retried attempts receive a fresh signal; snapshots from earlier attempts retain their original signal.
+
+Synchronous event-listener and telemetry exceptions are isolated from job accounting and reported as `QueueWarning` process warnings. Retry-policy exceptions terminate the job as failed.
 
 ```ts
 queue.process(async (job) => {
