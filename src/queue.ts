@@ -37,6 +37,9 @@ interface InternalJob<TData> {
   delay?: number;
   timeout?: number;
   controller: AbortController;
+  cancelled?: boolean;
+  firstStartedAtMono?: number;
+  processingTime?: number;
   maxRetries: number;
   internalTimeout?: number;
   sequence: number;
@@ -68,7 +71,7 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
   });
 
   #registry = new Map<string, InternalJob<TData>>();
-  #removedIds = new Set<string>();
+  #removedJobs = new Set<InternalJob<TData>>();
   #activeIds = new Set<string>();
 
   #handler: QueueHandler<TData, TResult> | undefined;
@@ -76,6 +79,8 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
   #running = 0;
   #paused = false;
   #isDraining = false;
+  #idle = true;
+  #idleWaiters: Array<() => void> = [];
   #sequence = 0;
   #completed = 0;
   #failed = 0;
@@ -129,12 +134,15 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
       options.defaultPriority ?? 0,
       "defaultPriority"
     );
-    this.#retryDelay = nonNegativeInteger(
+    this.#retryDelay = setTimeoutDelay(
       options.retryDelay ?? DEFAULT_RETRY_DELAY,
       "retryDelay"
     );
     this.#retryBackoff = options.retryBackoff ?? "fixed";
     this.#retryJitter = options.retryJitter ?? 0;
+    if (!Number.isFinite(this.#retryJitter) || this.#retryJitter < 0 || this.#retryJitter > 1) {
+      throw new RangeError("retryJitter must be between 0 and 1.");
+    }
     this.#computeRetryDelayFn = options.computeRetryDelay;
     this.#shouldRetryFn = options.shouldRetry;
     this.#idFactory = options.idFactory ?? defaultIdFactory;
@@ -143,7 +151,7 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
 
     if (options.rateLimit !== undefined) {
       this.#rateLimitMax = positiveInteger(options.rateLimit.max, "rateLimit.max");
-      this.#rateLimitPerMs = positiveInteger(options.rateLimit.perMs, "rateLimit.perMs");
+      this.#rateLimitPerMs = setTimeoutDelay(positiveInteger(options.rateLimit.perMs, "rateLimit.perMs"), "rateLimit.perMs");
       this.#windowStart = performance.now();
     }
 
@@ -152,7 +160,7 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
     }
 
     if (options.defaultTimeout !== undefined) {
-      this.#defaultTimeout = positiveInteger(options.defaultTimeout, "defaultTimeout");
+      this.#defaultTimeout = setTimeoutDelay(positiveInteger(options.defaultTimeout, "defaultTimeout"), "defaultTimeout");
     }
   }
 
@@ -163,7 +171,7 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
   }
 
   get pending(): number {
-    return this.#ready.size + this.#delayed.size - this.#removedIds.size;
+    return this.#ready.size + this.#delayed.size - this.#removedJobs.size;
   }
 
   get active(): number {
@@ -182,6 +190,7 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
 
   add(data: TData, options: AddOptions = {}): Job<TData> {
     const { job, delay } = this.#prepareJob(data, options);
+    this.#registry.set(job.id, job);
     const snapshot = this.#enqueueJob(job, delay);
     this.#drain();
     return snapshot;
@@ -197,13 +206,18 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
 
     // First pass: validate and prepare all items (all-or-nothing)
     const prepared: Array<{ job: InternalJob<TData>; delay: number }> = [];
+    const ids = new Set<string>();
     for (const { data, options = {} } of items) {
-      prepared.push(this.#prepareJob(data, options));
+      const item = this.#prepareJob(data, options);
+      if (ids.has(item.job.id)) throw new QueueDuplicateIdError(item.job.id);
+      ids.add(item.job.id);
+      prepared.push(item);
     }
 
     // Second pass: enqueue all (single #drain at the end)
     const results: Job<TData>[] = [];
     for (const { job, delay } of prepared) {
+      this.#registry.set(job.id, job);
       results.push(this.#enqueueJob(job, delay));
     }
 
@@ -249,26 +263,24 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
       for (const id of this.#activeIds) {
         const job = this.#registry.get(id);
         if (job !== undefined) {
+          job.cancelled = true;
           job.controller.abort(new QueueAbortedError(id));
         }
       }
     }
 
-    for (const [id, job] of this.#registry) {
-      if (!this.#activeIds.has(id)) {
-        this.#removedIds.add(id);
-        void job;
-      }
+    for (const id of this.#registry.keys()) {
+      if (!this.#activeIds.has(id)) this.#registry.delete(id);
     }
-
-    // Remove non-active jobs from registry
-    for (const id of this.#removedIds) {
-      if (!this.#activeIds.has(id)) {
-        this.#registry.delete(id);
-      }
-    }
-
+    this.#ready.clear();
+    this.#delayed.clear();
+    this.#removedJobs.clear();
     this.#clearTimer();
+    if (this.#rateLimitTimer !== undefined) {
+      clearTimeout(this.#rateLimitTimer);
+      this.#rateLimitTimer = undefined;
+    }
+    this.#drain();
     return this;
   }
 
@@ -284,7 +296,8 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
     }
 
     this.#registry.delete(id);
-    this.#removedIds.add(id);
+    this.#removedJobs.add(job);
+    this.#drain();
     return true;
   }
 
@@ -296,17 +309,18 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
 
     if (this.#activeIds.has(id)) {
       // Active: abort the controller — the .catch in #runJob will handle cleanup
+      job.cancelled = true;
       job.controller.abort(new QueueAbortedError(id));
     } else {
       // Pending: remove and immediately fail
       this.#registry.delete(id);
-      this.#removedIds.add(id);
+      this.#removedJobs.add(job);
       this.#failed += 1;
       const snapshot = publicJob(job);
       const error = new QueueAbortedError(id);
-      this.emit("failed", { job: snapshot, error });
-      this.emit("error", error);
-      this.#maybeEmitDrain();
+      this.#notify("failed", { job: snapshot, error });
+      this.#notify("error", error);
+      this.#drain();
     }
 
     return true;
@@ -340,7 +354,7 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
     }
 
     return new Promise<void>((resolve) => {
-      this.once("drain", resolve);
+      this.#idleWaiters.push(resolve);
     });
   }
 
@@ -425,18 +439,18 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
     }
 
     if (options.timeout !== undefined) {
-      job.timeout = positiveInteger(options.timeout, "timeout");
+      job.timeout = setTimeoutDelay(positiveInteger(options.timeout, "timeout"), "timeout");
       job.internalTimeout = job.timeout;
     } else if (this.#defaultTimeout !== undefined) {
       job.timeout = this.#defaultTimeout;
       job.internalTimeout = this.#defaultTimeout;
     }
 
-    this.#registry.set(id, job);
     return { job, delay };
   }
 
   #enqueueJob(job: InternalJob<TData>, delay: number): Job<TData> {
+    this.#idle = false;
     if (delay > 0) {
       this.#delayed.push({ job, dueAt: performance.now() + delay });
     } else {
@@ -460,24 +474,24 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
         this.#handler !== undefined &&
         this.#running < this.#concurrency
       ) {
-        if (!this.#checkRateLimit()) {
-          break;
-        }
-
         const job = this.#dequeueReady();
 
         if (job === undefined) {
           break;
         }
 
+        if (!this.#checkRateLimit()) {
+          this.#ready.push(job);
+          break;
+        }
         this.#runJob(job);
       }
 
-      this.#maybeEmitDrain();
       this.#scheduleDelayed();
     } finally {
       this.#isDraining = false;
     }
+    this.#maybeEmitDrain();
   }
 
   #dequeueReady(): InternalJob<TData> | undefined {
@@ -488,8 +502,8 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
         return undefined;
       }
 
-      if (this.#removedIds.has(job.id)) {
-        this.#removedIds.delete(job.id);
+      if (this.#removedJobs.has(job)) {
+        this.#removedJobs.delete(job);
         continue;
       }
 
@@ -509,8 +523,8 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
 
       this.#delayed.pop();
 
-      if (this.#removedIds.has(next.job.id)) {
-        this.#removedIds.delete(next.job.id);
+      if (this.#removedJobs.has(next.job)) {
+        this.#removedJobs.delete(next.job);
         continue;
       }
 
@@ -529,7 +543,7 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
         return;
       }
 
-      if (!this.#removedIds.has(next.job.id)) {
+      if (!this.#removedJobs.has(next.job)) {
         const delay = Math.max(0, next.dueAt - performance.now());
         this.#timer = setTimeout(() => {
           this.#timer = undefined;
@@ -545,7 +559,7 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
 
       // Clean up the removed item from the top of the delayed heap
       this.#delayed.pop();
-      this.#removedIds.delete(next.job.id);
+      this.#removedJobs.delete(next.job);
     }
   }
 
@@ -590,96 +604,113 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
     }
   }
 
+  // User callbacks must not change the outcome or accounting of a job.
+  #notify(event: string, ...args: unknown[]): void {
+    for (const listener of this.rawListeners(event)) {
+      try {
+        Reflect.apply(listener, this, args);
+      } catch (error) {
+        this.#reportCallbackError(error);
+      }
+    }
+  }
+
+  #reportCallbackError(error: unknown): void {
+    globalThis.process.emitWarning(
+      "Queue callback threw: " + (error instanceof Error ? error.message : String(error)),
+      "QueueWarning"
+    );
+  }
+
+  #reportSpan(span: TelemetrySpan): void {
+    try {
+      this.#telemetryOnSpan?.(span);
+    } catch (error) {
+      this.#reportCallbackError(error);
+    }
+  }
+
   #runJob(job: InternalJob<TData>): void {
     const handler = this.#handler;
-
     if (handler === undefined) {
       this.#ready.push(job);
       return;
     }
-
     this.#running += 1;
     this.#activeIds.add(job.id);
+    // Keep the initial signal exposed by add(); subsequent attempts get a fresh one.
+    if (job.attempts > 0) job.controller = new AbortController();
     job.attempts += 1;
     job.startedAt = Date.now();
     job.startedAtMono = performance.now();
-
+    job.firstStartedAtMono ??= job.startedAtMono;
     const exposedJob = publicJob(job);
-    this.emit("active", exposedJob);
+    this.#notify("active", exposedJob);
+    void this.#finishJob(handler, job, exposedJob);
+  }
 
-    void this.#execute(handler, job)
-      .then((result) => {
-        const finishedAtMono = performance.now();
-        this.#running -= 1;
-        this.#activeIds.delete(job.id);
-        this.#registry.delete(job.id);
+  async #finishJob(
+    handler: QueueHandler<TData, TResult>,
+    job: InternalJob<TData>,
+    exposedJob: Job<TData>
+  ): Promise<void> {
+    let outcome: { ok: true; result: TResult } | { ok: false; error: unknown };
+    try {
+      outcome = { ok: true, result: await this.#execute(handler, job) };
+    } catch (error) {
+      outcome = { ok: false, error };
+    }
+
+    const durationMs = performance.now() - job.startedAtMono!;
+    job.processingTime = (job.processingTime ?? 0) + durationMs;
+
+    // Evaluate retry policy while the job still owns its slot. A policy callback
+    // can cancel the job or throw; neither may leave a phantom registry entry.
+    let retryDelay: number | undefined;
+    if (!outcome.ok && !job.cancelled &&
+        !(outcome.error instanceof QueueAbortedError) &&
+        job.attempts <= job.maxRetries) {
+      try {
+        if (this.#shouldRetryFn?.(outcome.error, job.attempts) ?? true) {
+          retryDelay = this.#getRetryDelay(job.attempts, outcome.error);
+        }
+      } catch (error) {
+        outcome = { ok: false, error };
+      }
+    }
+    if (job.cancelled) {
+      outcome = { ok: false, error: new QueueAbortedError(job.id) };
+      retryDelay = undefined;
+    }
+
+    this.#running -= 1;
+    this.#activeIds.delete(job.id);
+    try {
+      if (retryDelay !== undefined && !outcome.ok) {
+        this.#delayed.push({ job, dueAt: performance.now() + retryDelay });
+        this.#notify("retry", {
+          job: exposedJob, error: outcome.error,
+          nextAttempt: job.attempts + 1, delay: retryDelay,
+        });
+        return;
+      }
+
+      this.#registry.delete(job.id);
+      this.#totalWaitTime += job.firstStartedAtMono! - job.enqueuedAtMono;
+      this.#totalProcessingTime += job.processingTime;
+      if (outcome.ok) {
         this.#completed += 1;
         this.#completedInWindow += 1;
-        this.#totalWaitTime += job.startedAtMono! - job.enqueuedAtMono;
-        this.#totalProcessingTime += finishedAtMono - job.startedAtMono!;
-        this.emit("completed", exposedJob, result as TResult);
-        this.#telemetryOnSpan?.({
-          jobId: job.id,
-          event: "job",
-          durationMs: finishedAtMono - job.startedAtMono!,
-          success: true,
-        });
-      })
-      .catch((error: unknown) => {
-        const finishedAtMono = performance.now();
-        this.#running -= 1;
-        this.#activeIds.delete(job.id);
-
-        // Cancelled jobs never retry
-        if (error instanceof QueueAbortedError) {
-          this.#registry.delete(job.id);
-          this.#failed += 1;
-          this.#totalWaitTime += job.startedAtMono! - job.enqueuedAtMono;
-          this.#totalProcessingTime += finishedAtMono - job.startedAtMono!;
-          this.emit("failed", { job: exposedJob, error });
-          this.emit("error", error);
-          this.#telemetryOnSpan?.({
-            jobId: job.id,
-            event: "job",
-            durationMs: finishedAtMono - job.startedAtMono!,
-            success: false,
-          });
-          return;
-        }
-
-        const canRetryByCount = job.attempts <= job.maxRetries;
-        const canRetryByPolicy =
-          this.#shouldRetryFn === undefined ||
-          this.#shouldRetryFn(error, job.attempts);
-
-        if (canRetryByCount && canRetryByPolicy) {
-          const retryDelay = this.#getRetryDelay(job.attempts, error);
-          this.emit("retry", {
-            job: exposedJob,
-            error,
-            nextAttempt: job.attempts + 1,
-            delay: retryDelay,
-          });
-          this.#delayed.push({ job, dueAt: performance.now() + retryDelay });
-          return;
-        }
-
-        this.#registry.delete(job.id);
+        this.#notify("completed", exposedJob, outcome.result);
+      } else {
         this.#failed += 1;
-        this.#totalWaitTime += job.startedAtMono! - job.enqueuedAtMono;
-        this.#totalProcessingTime += finishedAtMono - job.startedAtMono!;
-        this.emit("failed", { job: exposedJob, error });
-        this.emit("error", error);
-        this.#telemetryOnSpan?.({
-          jobId: job.id,
-          event: "job",
-          durationMs: finishedAtMono - job.startedAtMono!,
-          success: false,
-        });
-      })
-      .finally(() => {
-        this.#drain();
-      });
+        this.#notify("failed", { job: exposedJob, error: outcome.error });
+        this.#notify("error", outcome.error);
+      }
+      this.#reportSpan({ jobId: job.id, event: "job", durationMs, success: outcome.ok });
+    } finally {
+      this.#drain();
+    }
   }
 
   async #execute(
@@ -687,41 +718,26 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
     job: InternalJob<TData>
   ): Promise<TResult> {
     const signal = job.controller.signal;
-
-    const abortPromise = new Promise<never>((_, reject) => {
-      if (signal.aborted) {
-        reject(signal.reason as Error);
-        return;
-      }
-      signal.addEventListener("abort", () => reject(signal.reason as Error), { once: true });
-    });
-
-    const handlerPromise = Promise.resolve().then(() => handler(publicJob(job)));
-
-    if (job.internalTimeout === undefined) {
-      return await Promise.race([handlerPromise, abortPromise]) as TResult;
+    let timer: NodeJS.Timeout | undefined;
+    if (job.internalTimeout !== undefined) {
+      timer = setTimeout(() => {
+        job.controller.abort(new QueueTimeoutError(job.id, job.internalTimeout!));
+      }, job.internalTimeout);
+      if (this.#unrefTimers) timer.unref?.();
     }
 
-    let timeoutId: NodeJS.Timeout | undefined;
-
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timeoutId = setTimeout(() => {
-        const err = new QueueTimeoutError(job.id, job.internalTimeout!);
-        job.controller.abort(err);
-        reject(err);
-      }, job.internalTimeout);
-
-      if (this.#unrefTimers) {
-        timeoutId.unref?.();
-      }
-    });
-
+    // Abort is cooperative. Never release the slot until the handler settles,
+    // even if it ignores the signal. This preserves the concurrency invariant.
     try {
-      return await Promise.race([handlerPromise, abortPromise, timeoutPromise]) as TResult;
+      await Promise.resolve();
+      if (signal.aborted) throw signal.reason;
+      const result = await handler(publicJob(job));
+      if (signal.aborted) throw signal.reason;
+      return result;
+    } catch (error) {
+      throw signal.aborted ? signal.reason : error;
     } finally {
-      if (timeoutId !== undefined) {
-        clearTimeout(timeoutId);
-      }
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
@@ -729,13 +745,13 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
     const baseDelay = this.#retryDelay;
 
     if (this.#computeRetryDelayFn !== undefined) {
-      return this.#computeRetryDelayFn({ attempt, error, baseDelay });
+      return setTimeoutDelay(this.#computeRetryDelayFn({ attempt, error, baseDelay }), "retry delay");
     }
 
     let delay: number;
 
     if (this.#retryBackoff === "exponential") {
-      delay = baseDelay * Math.pow(2, attempt - 1);
+      delay = baseDelay === 0 ? 0 : Math.min(2_147_483_647, baseDelay * Math.pow(2, attempt - 1));
     } else {
       delay = baseDelay;
     }
@@ -745,12 +761,15 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
       delay = delay + (Math.random() * 2 - 1) * jitterRange;
     }
 
-    return Math.max(0, Math.round(delay));
+    return Math.min(2_147_483_647, Math.max(0, Math.round(delay)));
   }
 
   #maybeEmitDrain(): void {
-    if (this.#running === 0 && this.pending === 0) {
-      this.emit("drain");
+    if (this.#running === 0 && this.pending === 0 && !this.#idle) {
+      this.#idle = true;
+      const waiters = this.#idleWaiters.splice(0);
+      for (const resolve of waiters) resolve();
+      this.#notify("drain");
     }
   }
 }
