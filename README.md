@@ -24,7 +24,7 @@ A tiny, fast, in-memory job queue for Node.js. Zero runtime dependencies. Full T
 
 - **No persistence** — jobs are lost if the process restarts
 - **No distribution** — single process only; use BullMQ for Redis-backed distributed queues
-- **Cancellation is cooperative** — `job.signal` is aborted but the handler keeps running unless it checks the signal
+- **Cancellation is cooperative** — `job.signal` is aborted, but the queue retains the concurrency slot until the handler settles. A handler that never settles will keep its slot occupied.
 
 ---
 
@@ -121,13 +121,27 @@ queue.process(async (job) => {
 
 Resolves immediately if idle, otherwise waits for the next `drain`.
 
+### `queue.close({ abort }?): Promise<void>`
+
+Permanently stops admission (`queue.closed` becomes true). By default it
+resumes a paused queue and drains ready, delayed, and retried jobs. Closing a
+nonempty queue without a handler rejects and leaves it open. Calls to `add`
+and `addBulk` after closing throw `QueueClosedError`.
+
+Use `close({ abort: true })` to cancel queued jobs and signal running jobs,
+including when escalating an earlier graceful close. Both forms wait for
+running handlers to **actually settle**. A handler that ignores its signal
+and never settles can prevent shutdown; use your application's own shutdown
+deadline. Set `unrefTimers: false` if scheduled queue work should keep a
+standalone Node process alive.
+
 ### `queue.cancel(jobId): boolean`
 
-Cancels a job by ID. Active jobs get `job.signal` aborted with `QueueAbortedError` (no retry, counts as failed). Pending jobs are removed and `failed` is emitted.
+Cancels a job by ID. Active jobs get `job.signal` aborted with `QueueAbortedError` (no retry, counts as failed). Pending jobs are removed immediately, their signal aborts, and `failed` is emitted.
 
 ### `queue.remove(jobId): boolean`
 
-Silently removes a pending (non-active) job without emitting `failed`.
+Silently removes a pending (non-active) job in O(log n), releases its queue-held data, and does not emit `failed`.
 
 ### `queue.getJob(jobId): Job<TData> | undefined`
 
@@ -176,7 +190,7 @@ interface Job<T> {
   startedAt?: number;     // Date.now() when execution started
   delay?: number;
   timeout?: number;
-  signal: AbortSignal;    // aborted on timeout or cancel()
+  signal: AbortSignal;    // per-attempt signal; aborted on timeout or cancel()
 }
 ```
 
@@ -252,6 +266,10 @@ const queue = new Queue({
 
 ## Cooperative cancellation
 
+Timeouts and cancellation signal the active attempt immediately, but the job is not finalized and its concurrency slot is not released until the handler settles. Handlers should honor the signal and await all their work. A handler that never settles blocks its slot indefinitely; the queue cannot forcibly terminate arbitrary JavaScript. Retried attempts receive a fresh signal; snapshots from earlier attempts retain their original signal.
+
+Synchronous event-listener and telemetry exceptions are isolated from job accounting and reported as `QueueWarning` process warnings. Retry-policy exceptions terminate the job as failed.
+
 ```ts
 queue.process(async (job) => {
   const response = await fetch(url, { signal: job.signal });
@@ -300,6 +318,24 @@ queue.on("completed", (job: Job<Task>, result: Result) => {
 | ESM only | ESM + CJS |
 
 ---
+
+## Development checks
+
+```sh
+npm ci
+npm run typecheck
+npm run test:coverage
+npm run build
+npm run lint:pack
+npm run test:package
+node --expose-gc benchmark/queue.mjs
+```
+
+The benchmark reports median time and retained heap for a serial drain and
+for ready/delayed removal churn behind a pending job. Set `JOBS` or `TRIALS`
+to change the workload, or pass the absolute path to another ESM bundle to
+compare against that build. These are local microbenchmarks, not guarantees
+for I/O-bound handlers or cross-process queues.
 
 ## License
 
