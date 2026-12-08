@@ -25,3 +25,10 @@ export class QueueDuplicateIdError extends Error {
     this.name = "QueueDuplicateIdError";
   }
 }
+
+export class QueueClosedError extends Error {
+  constructor() {
+    super("Queue is closed and cannot accept new jobs.");
+    this.name = "QueueClosedError";
+  }
+}

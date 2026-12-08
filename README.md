@@ -121,13 +121,27 @@ queue.process(async (job) => {
 
 Resolves immediately if idle, otherwise waits for the next `drain`.
 
+### `queue.close({ abort }?): Promise<void>`
+
+Permanently stops admission (`queue.closed` becomes true). By default it
+resumes a paused queue and drains ready, delayed, and retried jobs. Closing a
+nonempty queue without a handler rejects and leaves it open. Calls to `add`
+and `addBulk` after closing throw `QueueClosedError`.
+
+Use `close({ abort: true })` to cancel queued jobs and signal running jobs,
+including when escalating an earlier graceful close. Both forms wait for
+running handlers to **actually settle**. A handler that ignores its signal
+and never settles can prevent shutdown; use your application's own shutdown
+deadline. Set `unrefTimers: false` if scheduled queue work should keep a
+standalone Node process alive.
+
 ### `queue.cancel(jobId): boolean`
 
-Cancels a job by ID. Active jobs get `job.signal` aborted with `QueueAbortedError` (no retry, counts as failed). Pending jobs are removed and `failed` is emitted.
+Cancels a job by ID. Active jobs get `job.signal` aborted with `QueueAbortedError` (no retry, counts as failed). Pending jobs are removed immediately, their signal aborts, and `failed` is emitted.
 
 ### `queue.remove(jobId): boolean`
 
-Silently removes a pending (non-active) job without emitting `failed`.
+Silently removes a pending (non-active) job in O(log n), releases its queue-held data, and does not emit `failed`.
 
 ### `queue.getJob(jobId): Job<TData> | undefined`
 
@@ -304,6 +318,24 @@ queue.on("completed", (job: Job<Task>, result: Result) => {
 | ESM only | ESM + CJS |
 
 ---
+
+## Development checks
+
+```sh
+npm ci
+npm run typecheck
+npm run test:coverage
+npm run build
+npm run lint:pack
+npm run test:package
+node --expose-gc benchmark/queue.mjs
+```
+
+The benchmark reports median time and retained heap for a serial drain and
+for ready/delayed removal churn behind a pending job. Set `JOBS` or `TRIALS`
+to change the workload, or pass the absolute path to another ESM bundle to
+compare against that build. These are local microbenchmarks, not guarantees
+for I/O-bound handlers or cross-process queues.
 
 ## License
 

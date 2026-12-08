@@ -2,6 +2,7 @@ export { Queue } from "./queue.js";
 export { MinHeap } from "./heap.js";
 export {
   QueueFullError,
+  QueueClosedError,
   QueueTimeoutError,
   QueueAbortedError,
   QueueDuplicateIdError,
@@ -13,6 +14,7 @@ export type {
   AddOptions,
   ProcessOptions,
   ClearOptions,
+  CloseOptions,
   QueueHandler,
   FailedEvent,
   RetryEvent,

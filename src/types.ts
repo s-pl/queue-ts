@@ -47,6 +47,11 @@ export interface ClearOptions {
   abortActive?: boolean;
 }
 
+export interface CloseOptions {
+  /** Cancel pending jobs and signal running handlers instead of draining. */
+  abort?: boolean;
+}
+
 export interface RateLimitOptions {
   max: number;
   perMs: number;

@@ -1,8 +1,9 @@
 import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
-import { MinHeap } from "./heap.js";
+import { IndexedHeap } from "./indexed-heap.js";
 import {
   QueueFullError,
+  QueueClosedError,
   QueueTimeoutError,
   QueueAbortedError,
   QueueDuplicateIdError,
@@ -20,6 +21,7 @@ import type {
   AddOptions,
   ProcessOptions,
   ClearOptions,
+  CloseOptions,
   QueueHandler,
   FailedEvent,
   RetryEvent,
@@ -45,37 +47,34 @@ interface InternalJob<TData> {
   sequence: number;
   enqueuedAtMono: number;
   startedAtMono?: number;
-}
-
-interface DelayedItem<TData> {
-  job: InternalJob<TData>;
-  dueAt: number;
+  dueAt: number | undefined;
+  heapIndex: number;
 }
 
 const DEFAULT_CONCURRENCY = 1;
 const DEFAULT_RETRY_DELAY = 100;
 
 export class Queue<TData, TResult = unknown> extends EventEmitter {
-  #ready = new MinHeap<InternalJob<TData>>((left, right) => {
+  #ready = new IndexedHeap<InternalJob<TData>>((left, right) => {
     if (left.priority !== right.priority) {
       return right.priority - left.priority;
     }
     return left.sequence - right.sequence;
   });
 
-  #delayed = new MinHeap<DelayedItem<TData>>((left, right) => {
-    if (left.dueAt !== right.dueAt) {
-      return left.dueAt - right.dueAt;
-    }
-    return left.job.sequence - right.job.sequence;
-  });
+  #delayed = new IndexedHeap<InternalJob<TData>>((left, right) =>
+    (left.dueAt! - right.dueAt!) || (left.sequence - right.sequence)
+  );
 
   #registry = new Map<string, InternalJob<TData>>();
-  #removedJobs = new Set<InternalJob<TData>>();
   #activeIds = new Set<string>();
 
   #handler: QueueHandler<TData, TResult> | undefined;
   #timer: NodeJS.Timeout | undefined;
+  #timerDueAt: number | undefined;
+  #closed = false;
+  #closeAborted = false;
+  #abortingClose = false;
   #running = 0;
   #paused = false;
   #isDraining = false;
@@ -171,11 +170,15 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
   }
 
   get pending(): number {
-    return this.#ready.size + this.#delayed.size - this.#removedJobs.size;
+    return this.#ready.size + this.#delayed.size;
   }
 
   get active(): number {
     return this.#running;
+  }
+
+  get closed(): boolean {
+    return this.#closed;
   }
 
   get completed(): number {
@@ -189,7 +192,10 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
   // ── Public API ────────────────────────────────────────────────────────────────
 
   add(data: TData, options: AddOptions = {}): Job<TData> {
+    this.#checkAdmission(1);
     const { job, delay } = this.#prepareJob(data, options);
+    this.#checkAdmission(1);
+    if (this.#registry.has(job.id)) throw new QueueDuplicateIdError(job.id);
     this.#registry.set(job.id, job);
     const snapshot = this.#enqueueJob(job, delay);
     this.#drain();
@@ -197,12 +203,7 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
   }
 
   addBulk(items: Array<{ data: TData; options?: AddOptions }>): Job<TData>[] {
-    if (
-      this.#maxSize !== undefined &&
-      this.size + items.length > this.#maxSize
-    ) {
-      throw new QueueFullError(this.#maxSize);
-    }
+    this.#checkAdmission(items.length);
 
     // First pass: validate and prepare all items (all-or-nothing)
     const prepared: Array<{ job: InternalJob<TData>; delay: number }> = [];
@@ -212,6 +213,12 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
       if (ids.has(item.job.id)) throw new QueueDuplicateIdError(item.job.id);
       ids.add(item.job.id);
       prepared.push(item);
+    }
+
+    // The ID factory is user code and can re-enter the queue during preparation.
+    this.#checkAdmission(prepared.length);
+    for (const { job } of prepared) {
+      if (this.#registry.has(job.id)) throw new QueueDuplicateIdError(job.id);
     }
 
     // Second pass: enqueue all (single #drain at the end)
@@ -230,6 +237,9 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
       throw new TypeError("Queue handler must be a function.");
     }
 
+    const concurrency = options.concurrency === undefined
+      ? this.#concurrency : positiveInteger(options.concurrency, "concurrency");
+
     if (this.#handler !== undefined) {
       globalThis.process.emitWarning(
         "Queue.process() called with a handler already set; replacing.",
@@ -239,16 +249,14 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
 
     this.#handler = handler;
 
-    if (options.concurrency !== undefined) {
-      this.#concurrency = positiveInteger(options.concurrency, "concurrency");
-    }
+    this.#concurrency = concurrency;
 
     this.#drain();
     return this;
   }
 
   pause(): this {
-    this.#paused = true;
+    if (!this.#closed) this.#paused = true;
     return this;
   }
 
@@ -259,29 +267,32 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
   }
 
   clear(options: ClearOptions = {}): this {
+    this.#clearPending();
     if (options.abortActive) {
-      for (const id of this.#activeIds) {
-        const job = this.#registry.get(id);
-        if (job !== undefined) {
-          job.cancelled = true;
-          job.controller.abort(new QueueAbortedError(id));
-        }
-      }
-    }
-
-    for (const id of this.#registry.keys()) {
-      if (!this.#activeIds.has(id)) this.#registry.delete(id);
-    }
-    this.#ready.clear();
-    this.#delayed.clear();
-    this.#removedJobs.clear();
-    this.#clearTimer();
-    if (this.#rateLimitTimer !== undefined) {
-      clearTimeout(this.#rateLimitTimer);
-      this.#rateLimitTimer = undefined;
+      for (const id of [...this.#activeIds]) this.cancel(id);
     }
     this.#drain();
     return this;
+  }
+
+  /** Stop accepting work, then wait for all running handlers to settle. */
+  async close(options: CloseOptions = {}): Promise<void> {
+    if (!options.abort && !this.#closed && !this.#handler && this.pending > 0) {
+      throw new Error("Cannot drain a queue with pending jobs and no handler.");
+    }
+    this.#closed = true;
+    if (options.abort && !this.#closeAborted) {
+      this.#closeAborted = true;
+      this.#abortingClose = true;
+      try {
+        for (const id of [...this.#registry.keys()]) this.cancel(id);
+      } finally {
+        this.#abortingClose = false;
+      }
+    }
+    this.#paused = false;
+    this.#drain();
+    await this.onIdle();
   }
 
   getJob(id: string): Job<TData> | undefined {
@@ -296,7 +307,7 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
     }
 
     this.#registry.delete(id);
-    this.#removedJobs.add(job);
+    this.#removePending(job);
     this.#drain();
     return true;
   }
@@ -314,10 +325,11 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
     } else {
       // Pending: remove and immediately fail
       this.#registry.delete(id);
-      this.#removedJobs.add(job);
+      this.#removePending(job);
       this.#failed += 1;
-      const snapshot = publicJob(job);
       const error = new QueueAbortedError(id);
+      job.controller.abort(error);
+      const snapshot = publicJob(job);
       this.#notify("failed", { job: snapshot, error });
       this.#notify("error", error);
       this.#drain();
@@ -406,14 +418,42 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
 
   // ── Internal helpers ──────────────────────────────────────────────────────────
 
+  #checkAdmission(count: number): void {
+    if (this.#closed) throw new QueueClosedError();
+    if (this.#maxSize !== undefined && count > this.#maxSize - this.size) {
+      throw new QueueFullError(this.#maxSize);
+    }
+  }
+
+  #removePending(job: InternalJob<TData>): void {
+    if (job.dueAt !== undefined) {
+      this.#delayed.remove(job);
+    } else {
+      this.#ready.remove(job);
+    }
+  }
+
+  #clearPending(): void {
+    for (const id of this.#registry.keys()) {
+      if (!this.#activeIds.has(id)) this.#registry.delete(id);
+    }
+    this.#ready.clear();
+    this.#delayed.clear();
+    this.#clearTimer();
+    this.#clearRateLimitTimer();
+  }
+
+  #clearRateLimitTimer(): void {
+    if (this.#rateLimitTimer !== undefined) {
+      clearTimeout(this.#rateLimitTimer);
+      this.#rateLimitTimer = undefined;
+    }
+  }
+
   #prepareJob(
     data: TData,
     options: AddOptions
   ): { job: InternalJob<TData>; delay: number } {
-    if (this.#maxSize !== undefined && this.size >= this.#maxSize) {
-      throw new QueueFullError(this.#maxSize);
-    }
-
     const id = options.id ?? this.#idFactory();
 
     if (this.#registry.has(id)) {
@@ -431,6 +471,8 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
       enqueuedAtMono: performance.now(),
       maxRetries: nonNegativeInteger(options.retries ?? this.#defaultRetries, "retries"),
       sequence: this.#sequence++,
+      heapIndex: -1,
+      dueAt: undefined,
       controller: new AbortController(),
     };
 
@@ -452,7 +494,7 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
   #enqueueJob(job: InternalJob<TData>, delay: number): Job<TData> {
     this.#idle = false;
     if (delay > 0) {
-      this.#delayed.push({ job, dueAt: performance.now() + delay });
+      this.#delayJob(job, delay);
     } else {
       this.#ready.push(job);
     }
@@ -460,7 +502,7 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
   }
 
   #drain(): void {
-    if (this.#isDraining) {
+    if (this.#isDraining || this.#abortingClose) {
       return;
     }
 
@@ -474,100 +516,64 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
         this.#handler !== undefined &&
         this.#running < this.#concurrency
       ) {
-        const job = this.#dequeueReady();
+        const job = this.#ready.peek();
 
         if (job === undefined) {
           break;
         }
 
         if (!this.#checkRateLimit()) {
-          this.#ready.push(job);
           break;
         }
+        this.#ready.pop();
         this.#runJob(job);
       }
 
       this.#scheduleDelayed();
+      if (this.#ready.size === 0 || this.#paused) this.#clearRateLimitTimer();
     } finally {
       this.#isDraining = false;
     }
     this.#maybeEmitDrain();
   }
 
-  #dequeueReady(): InternalJob<TData> | undefined {
-    while (true) {
-      const job = this.#ready.pop();
-
-      if (job === undefined) {
-        return undefined;
-      }
-
-      if (this.#removedJobs.has(job)) {
-        this.#removedJobs.delete(job);
-        continue;
-      }
-
-      return job;
-    }
+  #delayJob(job: InternalJob<TData>, delay: number): void {
+    job.dueAt = performance.now() + delay;
+    this.#delayed.push(job);
   }
 
   #moveDueDelayedJobs(): void {
+    if (this.#delayed.size === 0) return;
     const now = performance.now();
-
     while (true) {
       const next = this.#delayed.peek();
-
-      if (next === undefined || next.dueAt > now) {
-        return;
-      }
-
+      if (next === undefined || next.dueAt! > now) return;
       this.#delayed.pop();
-
-      if (this.#removedJobs.has(next.job)) {
-        this.#removedJobs.delete(next.job);
-        continue;
-      }
-
-      this.#ready.push(next.job);
+      next.dueAt = undefined;
+      this.#ready.push(next);
     }
   }
 
   #scheduleDelayed(): void {
+    const dueAt = this.#delayed.peek()?.dueAt;
+    if (dueAt === this.#timerDueAt) return;
+
     this.#clearTimer();
+    if (dueAt === undefined) return;
 
-    // Skip already-removed items at the top of the heap
-    while (true) {
-      const next = this.#delayed.peek();
-
-      if (next === undefined) {
-        return;
-      }
-
-      if (!this.#removedJobs.has(next.job)) {
-        const delay = Math.max(0, next.dueAt - performance.now());
-        this.#timer = setTimeout(() => {
-          this.#timer = undefined;
-          this.#drain();
-        }, delay);
-
-        if (this.#unrefTimers) {
-          this.#timer.unref?.();
-        }
-
-        return;
-      }
-
-      // Clean up the removed item from the top of the delayed heap
-      this.#delayed.pop();
-      this.#removedJobs.delete(next.job);
-    }
+    this.#timerDueAt = dueAt;
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined;
+      this.#timerDueAt = undefined;
+      this.#drain();
+    }, Math.max(1, Math.ceil(dueAt - performance.now())));
+    if (this.#unrefTimers) this.#timer.unref?.();
   }
 
   #clearTimer(): void {
-    if (this.#timer !== undefined) {
-      clearTimeout(this.#timer);
-      this.#timer = undefined;
-    }
+    if (this.#timer !== undefined) clearTimeout(this.#timer);
+    this.#timer = undefined;
+    this.#timerDueAt = undefined;
   }
 
   #checkRateLimit(): boolean {
@@ -594,7 +600,7 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
   #scheduleRateLimitDrain(): void {
     if (this.#rateLimitTimer !== undefined) return;
     const nextWindow = this.#windowStart + this.#rateLimitPerMs!;
-    const delay = Math.max(0, nextWindow - performance.now());
+    const delay = Math.max(1, Math.ceil(nextWindow - performance.now()));
     this.#rateLimitTimer = setTimeout(() => {
       this.#rateLimitTimer = undefined;
       this.#drain();
@@ -608,23 +614,30 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
   #notify(event: string, ...args: unknown[]): void {
     for (const listener of this.rawListeners(event)) {
       try {
-        Reflect.apply(listener, this, args);
+        this.#observeCallback(Reflect.apply(listener, this, args));
       } catch (error) {
         this.#reportCallbackError(error);
       }
     }
   }
 
+  #observeCallback(result: unknown): void {
+    if ((result !== null && typeof result === "object") || typeof result === "function") {
+      void Promise.resolve(result).catch((error: unknown) => this.#reportCallbackError(error));
+    }
+  }
+
   #reportCallbackError(error: unknown): void {
-    globalThis.process.emitWarning(
-      "Queue callback threw: " + (error instanceof Error ? error.message : String(error)),
-      "QueueWarning"
-    );
+    let message = "unknown error";
+    try {
+      message = error instanceof Error ? error.message : String(error);
+    } catch { /* A thrown value need not support string conversion. */ }
+    globalThis.process.emitWarning("Queue callback threw: " + message, "QueueWarning");
   }
 
   #reportSpan(span: TelemetrySpan): void {
     try {
-      this.#telemetryOnSpan?.(span);
+      this.#observeCallback(this.#telemetryOnSpan?.(span));
     } catch (error) {
       this.#reportCallbackError(error);
     }
@@ -687,7 +700,7 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
     this.#activeIds.delete(job.id);
     try {
       if (retryDelay !== undefined && !outcome.ok) {
-        this.#delayed.push({ job, dueAt: performance.now() + retryDelay });
+        this.#delayJob(job, retryDelay);
         this.#notify("retry", {
           job: exposedJob, error: outcome.error,
           nextAttempt: job.attempts + 1, delay: retryDelay,
@@ -718,26 +731,41 @@ export class Queue<TData, TResult = unknown> extends EventEmitter {
     job: InternalJob<TData>
   ): Promise<TResult> {
     const signal = job.controller.signal;
-    let timer: NodeJS.Timeout | undefined;
-    if (job.internalTimeout !== undefined) {
-      timer = setTimeout(() => {
-        job.controller.abort(new QueueTimeoutError(job.id, job.internalTimeout!));
-      }, job.internalTimeout);
-      if (this.#unrefTimers) timer.unref?.();
-    }
-
-    // Abort is cooperative. Never release the slot until the handler settles,
-    // even if it ignores the signal. This preserves the concurrency invariant.
-    try {
+    const timeout = job.internalTimeout;
+    if (timeout === undefined) {
       await Promise.resolve();
       if (signal.aborted) throw signal.reason;
+      try {
+        const result = await handler(publicJob(job));
+        if (signal.aborted) throw signal.reason;
+        return result;
+      } catch (error) {
+        throw signal.aborted ? signal.reason : error;
+      }
+    }
+
+    const deadline = job.startedAtMono! + timeout;
+    const abortOnTimeout = () => job.controller.abort(new QueueTimeoutError(job.id, timeout));
+    const timer = setTimeout(abortOnTimeout, Math.max(1, Math.ceil(deadline - performance.now())));
+    if (this.#unrefTimers) timer.unref?.();
+    const checkDeadline = () => {
+      if (!signal.aborted && performance.now() >= deadline) abortOnTimeout();
+    };
+
+    // Abort is cooperative. Never release the slot until the handler settles.
+    try {
+      await Promise.resolve();
+      checkDeadline();
+      if (signal.aborted) throw signal.reason;
       const result = await handler(publicJob(job));
+      checkDeadline();
       if (signal.aborted) throw signal.reason;
       return result;
     } catch (error) {
+      checkDeadline();
       throw signal.aborted ? signal.reason : error;
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
+      clearTimeout(timer);
     }
   }
 

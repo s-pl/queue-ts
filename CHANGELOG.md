@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Remove ready and delayed jobs directly from indexed heaps to bound queue-owned retention under cancellation churn.
+- Add graceful and abortive `Queue.close()`, with cooperative shutdown and explicit admission rejection.
+- Keep async observers from causing unhandled rejections; detect timeouts when synchronous work delays the timer.
+- Recheck bulk admission after user ID factories and keep handler updates atomic on invalid options.
+- Align Vitest and its coverage provider, add a Node 20/22/24 CI matrix, and include a reproducible benchmark.
+
+
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
